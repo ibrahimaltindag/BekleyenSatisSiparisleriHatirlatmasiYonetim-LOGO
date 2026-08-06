@@ -1,0 +1,140 @@
+WITH BekleyenSiparisler AS
+(
+    SELECT
+        CLF.CODE AS CariHesapKodu,
+        CLF.DEFINITION_ AS CariHesapUnvani,
+        ORF.LOGICALREF AS SiparisRef,
+        ORFL.LOGICALREF AS SatirRef,
+        DATEDIFF(DAY, ORF.DATE_, CAST(GETDATE() AS DATE)) AS GecenGun,
+
+        ISNULL(ORFL.AMOUNT, 0) AS ToplamMiktar,
+        ISNULL(ORFL.SHIPPEDAMOUNT, 0) AS SevkEdilenMiktar,
+        ISNULL(ORFL.AMOUNT, 0) - ISNULL(ORFL.SHIPPEDAMOUNT, 0) AS BekleyenMiktar,
+
+        ISNULL(IND.IndirimOrani, 0) AS IndirimOrani,
+        ISNULL(ORFL.VAT, 0) AS KdvOrani,
+
+        CASE 
+            WHEN ISNULL(ORFL.AMOUNT, 0) > 0 THEN
+                ISNULL(ORFL.PRICE, 0)
+                *
+                (
+                    ISNULL(ORFL.AMOUNT, 0) - ISNULL(ORFL.SHIPPEDAMOUNT, 0)
+                )
+                *
+                (
+                    1 - 
+                    CASE 
+                        WHEN ISNULL(IND.IndirimOrani, 0) < 0 THEN 0
+                        WHEN ISNULL(IND.IndirimOrani, 0) > 100 THEN 100
+                        ELSE ISNULL(IND.IndirimOrani, 0)
+                    END / 100.0
+                )
+            ELSE 0
+        END AS BekleyenTutarTL,
+
+        CASE 
+            WHEN ISNULL(ORFL.AMOUNT, 0) > 0
+             AND NULLIF(GUNCELKUR.EuroKuru, 0) IS NOT NULL
+            THEN
+                (
+                    ISNULL(ORFL.PRICE, 0)
+                    *
+                    (
+                        ISNULL(ORFL.AMOUNT, 0) - ISNULL(ORFL.SHIPPEDAMOUNT, 0)
+                    )
+                    *
+                    (
+                        1 - 
+                        CASE 
+                            WHEN ISNULL(IND.IndirimOrani, 0) < 0 THEN 0
+                            WHEN ISNULL(IND.IndirimOrani, 0) > 100 THEN 100
+                            ELSE ISNULL(IND.IndirimOrani, 0)
+                        END / 100.0
+                    )
+                )
+                / NULLIF(GUNCELKUR.EuroKuru, 0)
+            ELSE 0
+        END AS BekleyenTutarEUR
+
+    FROM LG_001_01_ORFICHE ORF
+
+    INNER JOIN LG_001_01_ORFLINE ORFL 
+        ON ORFL.ORDFICHEREF = ORF.LOGICALREF
+
+    INNER JOIN LG_001_CLCARD CLF
+        ON ORF.CLIENTREF = CLF.LOGICALREF
+
+    LEFT JOIN LV_001_01_GNTOTST GNT
+        ON GNT.STOCKREF = ORFL.STOCKREF
+       AND GNT.INVENNO = -1
+
+    OUTER APPLY
+    (
+        SELECT TOP 1
+            DE.RATES1 AS EuroKuru
+        FROM L_DAILYEXCHANGES DE
+        WHERE DE.CRTYPE = 20
+          AND DE.DATE_ <= 
+              (
+                  YEAR(GETDATE()) * 65536 
+                  + MONTH(GETDATE()) * 256 
+                  + DAY(GETDATE())
+              )
+          AND ISNULL(DE.RATES1, 0) > 0
+        ORDER BY DE.DATE_ DESC
+    ) GUNCELKUR
+
+    OUTER APPLY
+    (
+        SELECT 
+            MAX(ISNULL(DISC.DISCPER, 0)) AS IndirimOrani
+        FROM LG_001_01_ORFLINE DISC
+        WHERE DISC.ORDFICHEREF = ORF.LOGICALREF
+          AND DISC.LINETYPE = 2
+          AND DISC.PARENTLNREF = ORFL.LOGICALREF
+    ) IND
+
+    WHERE ORFL.CLOSED = 0
+      AND ORF.TRCODE = 1
+      AND ORFL.LINETYPE IN (0, 4)
+      AND ISNULL(ORFL.AMOUNT, 0) - ISNULL(ORFL.SHIPPEDAMOUNT, 0) > 0
+      AND
+      (
+          ORFL.LINETYPE = 4
+          OR
+          (
+              ORFL.LINETYPE = 0
+              AND ISNULL(GNT.ONHAND, 0) <= 0
+              AND DATEDIFF(DAY, ORF.DATE_, CAST(GETDATE() AS DATE)) > 30
+          )
+          OR
+          (
+              ORFL.LINETYPE = 0
+              AND ISNULL(GNT.ONHAND, 0) > 0
+              AND DATEDIFF(DAY, ORF.DATE_, CAST(GETDATE() AS DATE)) > 7
+          )
+      )
+)
+
+SELECT
+    CariHesapKodu,
+    CariHesapUnvani,
+
+    COUNT(DISTINCT SiparisRef) AS BekleyenSiparisSayisi,
+    COUNT(SatirRef) AS BekleyenSiparisKalemiSayisi,
+
+    SUM(ToplamMiktar) AS ToplamMiktar,
+    SUM(SevkEdilenMiktar) AS SevkEdilenMiktar,
+    SUM(BekleyenMiktar) AS KalanMiktar,
+
+    CAST(SUM(BekleyenTutarTL) AS DECIMAL(18,2)) AS BekleyenTutarTL,
+    CAST(SUM(BekleyenTutarEUR) AS DECIMAL(18,2)) AS BekleyenTutarEUR,
+
+    CAST(ROUND(AVG(CAST(GecenGun AS DECIMAL(18,2))), 0) AS INT) AS OrtalamaGecenGun
+
+FROM BekleyenSiparisler
+
+GROUP BY
+    CariHesapKodu,
+    CariHesapUnvani;
